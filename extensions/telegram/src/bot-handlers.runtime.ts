@@ -94,6 +94,10 @@ import {
 import type { TelegramContext, TelegramGetChat } from "./bot/types.js";
 import { buildCommandsPaginationKeyboard, buildTelegramModelsMenuButtons } from "./command-ui.js";
 import {
+  appendTelegramInboundToVault,
+  isDigitalTwinVaultSinkEnabled,
+} from "./digital-twin-vault-sink.js";
+import {
   resolveTelegramConversationBaseSessionKey,
   resolveTelegramConversationRoute,
 } from "./conversation-route.js";
@@ -1719,12 +1723,39 @@ export const registerTelegramHandlers = ({
           debounceLane,
         })
       : null;
+    const receivedAtMs = Date.now();
+    // Personal Digital-twins pipeline: fire-and-forget vault append for the
+    // raw inbound text. Guarded by OPENCLAW_DIGITAL_TWIN_VAULT_DIR — no-op
+    // upstream. Failure here must never affect the inbound dispatch path.
+    if (isDigitalTwinVaultSinkEnabled()) {
+      const inboundText = getTelegramTextParts(msg).text;
+      if (inboundText && inboundText.trim().length > 0) {
+        const senderName =
+          msg.from?.username?.trim() ||
+          [msg.from?.first_name, msg.from?.last_name]
+            .filter((s): s is string => Boolean(s && s.trim()))
+            .join(" ")
+            .trim() ||
+          undefined;
+        void appendTelegramInboundToVault({
+          text: inboundText,
+          chatId,
+          messageId: msg.message_id,
+          ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
+          ...(senderName ? { senderName } : {}),
+          ...(accountId ? { accountId } : {}),
+          receivedAtMs,
+        }).catch(() => {
+          // Sink already logs internally; swallow here to avoid noisy unhandled rejections.
+        });
+      }
+    }
     await inboundDebouncer.enqueue({
       ctx,
       msg,
       allMedia,
       storeAllowFrom,
-      receivedAtMs: Date.now(),
+      receivedAtMs,
       debounceKey,
       debounceLane,
       botUsername: ctx.me?.username,
