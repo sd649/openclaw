@@ -314,6 +314,13 @@ async function requestSkillInstallApprovalDecision(
   },
 ): Promise<{ id: string; decision: string | null } | { error: string }> {
   try {
+    // PluginApprovalRequestPayload accepts severity ∈ {"info","warning","critical"}.
+    // Skill installs are supply-chain operations — warn by default.
+    const descriptionParts = [
+      payload.reason ? `Reason: ${payload.reason}` : null,
+      payload.baseUrl ? `Registry: ${payload.baseUrl}` : null,
+      `Workspace: ${payload.workspaceDir}`,
+    ].filter((part): part is string => part !== null);
     const requestResult = await callGateway<{ id?: string; decision?: string | null }>(
       "plugin.approval.request",
       { timeoutMs: 180_000 },
@@ -321,20 +328,12 @@ async function requestSkillInstallApprovalDecision(
         pluginId: "openclaw.skills",
         toolName: "skills.install",
         title: `Install skill "${payload.slug}"${payload.version ? `@${payload.version}` : ""}`,
-        description: payload.reason
-          ? `Agent reason: ${payload.reason}`
-          : `Skill install requested by agent for workspace ${payload.workspaceDir}.`,
-        severity: "medium",
+        description: descriptionParts.join(" · "),
+        severity: "warning",
         allowedDecisions: ["allow-once", "deny"],
+        ...(payload.agentId ? { agentId: payload.agentId } : {}),
         timeoutMs: 180_000,
         twoPhase: true,
-        metadata: {
-          slug: payload.slug,
-          ...(payload.version ? { version: payload.version } : {}),
-          ...(payload.baseUrl ? { baseUrl: payload.baseUrl } : {}),
-          workspaceDir: payload.workspaceDir,
-          ...(payload.agentId ? { agentId: payload.agentId } : {}),
-        },
       },
       { expectFinal: false },
     );
