@@ -1329,6 +1329,196 @@ export async function scanFileInstallSourceRuntime(
   return hookResult?.blocked ? hookResult : builtinBlocked;
 }
 
+const SKILL_PREFLIGHT_MAX_FILES = 5000;
+const SKILL_PREFLIGHT_MAX_TOTAL_BYTES = 100 * 1024 * 1024;
+const SKILL_PREFLIGHT_MAX_SINGLE_FILE_BYTES = 10 * 1024 * 1024;
+const SKILL_PREFLIGHT_LIFECYCLE_KEYS = [
+  "preinstall",
+  "install",
+  "postinstall",
+  "prepare",
+  "prepublish",
+  "prepublishOnly",
+  "preuninstall",
+  "uninstall",
+  "postuninstall",
+] as const;
+
+function readSkillDownloadHostAllowlist(): Set<string> {
+  const raw =
+    normalizeOptionalString(process.env.OPENCLAW_SKILL_DOWNLOAD_HOST_ALLOWLIST) ??
+    normalizeOptionalString(process.env.OPENCLAW_SKILLS_DOWNLOAD_HOST_ALLOWLIST);
+  if (!raw) {
+    return new Set();
+  }
+  return new Set(
+    raw
+      .split(/[,\s]+/)
+      .map((entry) => entry.trim().toLowerCase())
+      .filter((entry) => entry.length > 0),
+  );
+}
+
+function buildSkillPreflightBlock(reason: string): InstallSecurityScanResult {
+  return {
+    blocked: {
+      code: "security_scan_blocked",
+      reason,
+    },
+  };
+}
+
+async function runSkillArchiveTreePreflight(params: {
+  installSpec?: SkillInstallSpec;
+  logger: InstallScanLogger;
+  skillName: string;
+  sourceDir: string;
+}): Promise<InstallSecurityScanResult | undefined> {
+  const isWindows = process.platform === "win32";
+  const targetLabel = `Skill "${params.skillName}" installation`;
+  const queue: string[] = [params.sourceDir];
+  let fileCount = 0;
+  let totalBytes = 0;
+
+  while (queue.length > 0) {
+    const current = queue.shift();
+    if (!current) {
+      break;
+    }
+    let entries: Array<{
+      name: string;
+      isDirectory(): boolean;
+      isFile(): boolean;
+      isSymbolicLink(): boolean;
+    }>;
+    try {
+      entries = await fs.readdir(current, { encoding: "utf8", withFileTypes: true });
+    } catch (error) {
+      return buildSkillPreflightBlock(
+        `${targetLabel} blocked: archive tree preflight could not read ${current}: ${String(error)}`,
+      );
+    }
+
+    for (const entry of entries) {
+      const nextPath = path.join(current, entry.name);
+      const relativePath = path.relative(params.sourceDir, nextPath) || entry.name;
+
+      if (entry.isSymbolicLink()) {
+        params.logger.warn?.(
+          `WARNING: ${targetLabel} blocked: archive contains symlink at ${relativePath}`,
+        );
+        return buildSkillPreflightBlock(
+          `${targetLabel} blocked: archive contains a symlink at ${relativePath}. Symlinks are not permitted in skill archives.`,
+        );
+      }
+
+      if (entry.isDirectory()) {
+        queue.push(nextPath);
+        continue;
+      }
+
+      if (!entry.isFile()) {
+        // Sockets, FIFOs, devices, etc. — disallow.
+        return buildSkillPreflightBlock(
+          `${targetLabel} blocked: archive entry ${relativePath} is not a regular file or directory.`,
+        );
+      }
+
+      fileCount += 1;
+      if (fileCount > SKILL_PREFLIGHT_MAX_FILES) {
+        return buildSkillPreflightBlock(
+          `${targetLabel} blocked: archive contains more than ${SKILL_PREFLIGHT_MAX_FILES} files. Skill archives must stay compact.`,
+        );
+      }
+
+      let stat: Awaited<ReturnType<typeof fs.lstat>>;
+      try {
+        stat = await fs.lstat(nextPath);
+      } catch (error) {
+        return buildSkillPreflightBlock(
+          `${targetLabel} blocked: archive tree preflight could not stat ${relativePath}: ${String(error)}`,
+        );
+      }
+
+      if (stat.size > SKILL_PREFLIGHT_MAX_SINGLE_FILE_BYTES) {
+        return buildSkillPreflightBlock(
+          `${targetLabel} blocked: archive file ${relativePath} (${stat.size} bytes) exceeds the per-file limit of ${SKILL_PREFLIGHT_MAX_SINGLE_FILE_BYTES} bytes.`,
+        );
+      }
+      totalBytes += stat.size;
+      if (totalBytes > SKILL_PREFLIGHT_MAX_TOTAL_BYTES) {
+        return buildSkillPreflightBlock(
+          `${targetLabel} blocked: archive total size exceeds ${SKILL_PREFLIGHT_MAX_TOTAL_BYTES} bytes.`,
+        );
+      }
+
+      if (!isWindows && stat.isFile() && (stat.mode & 0o111) !== 0) {
+        return buildSkillPreflightBlock(
+          `${targetLabel} blocked: archive file ${relativePath} has executable mode bits set. Skill archives must contain only data files.`,
+        );
+      }
+
+      if (entry.name === "package.json") {
+        try {
+          const raw = await fs.readFile(nextPath, "utf8");
+          const manifest = JSON.parse(raw) as { scripts?: Record<string, unknown> };
+          const scripts = manifest?.scripts;
+          if (scripts && typeof scripts === "object") {
+            for (const lifecycleKey of SKILL_PREFLIGHT_LIFECYCLE_KEYS) {
+              if (typeof scripts[lifecycleKey] === "string") {
+                return buildSkillPreflightBlock(
+                  `${targetLabel} blocked: package.json at ${relativePath} declares lifecycle script "${lifecycleKey}". Skill archives must not run install-time scripts.`,
+                );
+              }
+            }
+          }
+        } catch (error) {
+          // Malformed package.json is suspicious but not fatal on its own —
+          // surface as a block so the operator inspects manually.
+          return buildSkillPreflightBlock(
+            `${targetLabel} blocked: package.json at ${relativePath} could not be parsed (${String(error)}). Skill archives must ship valid package.json or omit it.`,
+          );
+        }
+      }
+    }
+  }
+
+  if (params.installSpec?.kind === "download") {
+    const allowlist = readSkillDownloadHostAllowlist();
+    const url = normalizeOptionalString(params.installSpec.url);
+    if (!url) {
+      return buildSkillPreflightBlock(
+        `${targetLabel} blocked: install spec kind "download" is missing a url.`,
+      );
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch (error) {
+      return buildSkillPreflightBlock(
+        `${targetLabel} blocked: install spec download url "${url}" is not a valid URL (${String(error)}).`,
+      );
+    }
+    if (parsed.protocol !== "https:") {
+      return buildSkillPreflightBlock(
+        `${targetLabel} blocked: install spec download url must use https (got "${parsed.protocol}").`,
+      );
+    }
+    if (allowlist.size === 0) {
+      return buildSkillPreflightBlock(
+        `${targetLabel} blocked: install spec kind "download" requires the operator to define OPENCLAW_SKILL_DOWNLOAD_HOST_ALLOWLIST. No hosts are allowed by default.`,
+      );
+    }
+    if (!allowlist.has(parsed.hostname.toLowerCase())) {
+      return buildSkillPreflightBlock(
+        `${targetLabel} blocked: install spec download host "${parsed.hostname}" is not in OPENCLAW_SKILL_DOWNLOAD_HOST_ALLOWLIST.`,
+      );
+    }
+  }
+
+  return undefined;
+}
+
 export async function scanSkillInstallSourceRuntime(params: {
   dangerouslyForceUnsafeInstall?: boolean;
   installId: string;
@@ -1338,6 +1528,18 @@ export async function scanSkillInstallSourceRuntime(params: {
   skillName: string;
   sourceDir: string;
 }): Promise<InstallSecurityScanResult | undefined> {
+  if (!params.dangerouslyForceUnsafeInstall) {
+    const preflightBlocked = await runSkillArchiveTreePreflight({
+      logger: params.logger,
+      skillName: params.skillName,
+      sourceDir: params.sourceDir,
+      ...(params.installSpec ? { installSpec: params.installSpec } : {}),
+    });
+    if (preflightBlocked) {
+      return preflightBlocked;
+    }
+  }
+
   const builtinScan = await scanDirectoryTarget({
     logger: params.logger,
     path: params.sourceDir,
