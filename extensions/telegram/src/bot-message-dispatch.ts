@@ -51,6 +51,10 @@ import {
   sleepWithAbort,
 } from "openclaw/plugin-sdk/runtime-env";
 import { resolveTelegramConfigReasoningDefault } from "./agent-config.js";
+import {
+  resolveTelegramAutoModelOverride,
+  type AutoModelOverride,
+} from "./auto-model-override.js";
 import type { TelegramBotDeps } from "./bot-deps.js";
 import type { TelegramMessageContext } from "./bot-message-context.js";
 import {
@@ -1285,6 +1289,20 @@ export const dispatchTelegramMessage = async ({
       void statusReactionController.setThinking();
     }
 
+    // Phase 1 — hard-task auto model override (e.g. Sonnet → Opus for one turn).
+    // Core resolveReplyDirectives gates the rest (explicit /model wins, session
+    // sticky wins, heartbeat pin wins). We pass the classifier result as a hint.
+    const autoModelOverrideText =
+      (typeof ctxPayload.BodyForAgent === "string" ? ctxPayload.BodyForAgent : undefined) ??
+      (typeof ctxPayload.RawBody === "string" ? ctxPayload.RawBody : undefined) ??
+      "";
+    const isNativeTelegramCommand = /^\s*\/[a-zA-Z][a-zA-Z0-9_]*/.test(autoModelOverrideText);
+    const telegramAutoModelOverride: AutoModelOverride | undefined =
+      resolveTelegramAutoModelOverride({
+        text: autoModelOverrideText,
+        isNativeCommand: isNativeTelegramCommand,
+      });
+
     const { onModelSelected, ...replyPipeline } = (
       telegramDeps.createChannelMessageReplyPipeline ?? createChannelMessageReplyPipeline
     )({
@@ -1554,6 +1572,7 @@ export const dispatchTelegramMessage = async ({
                   skillFilter,
                   disableBlockStreaming,
                   abortSignal: roomEventAbortController?.signal,
+                  autoModelOverride: telegramAutoModelOverride,
                   sourceReplyDeliveryMode: isRoomEvent ? "message_tool_only" : undefined,
                   queuedDeliveryCorrelations: isRoomEvent
                     ? [{ begin: beginDeliveryCorrelation }]

@@ -196,4 +196,13 @@ export type GetReplyOptions = {
   hasRepliedRef?: { value: boolean };
   /** Override agent timeout in seconds (0 = no timeout). Threads through to resolveAgentTimeoutMs. */
   timeoutOverrideSeconds?: number;
+  /**
+   * Provider-suggested one-turn model override (e.g. Telegram hard-task auto Opus).
+   * Honored by resolveReplyDirectives only when (a) no explicit user model directive,
+   * (b) no session sticky model override, (c) no heartbeat-pinned model, and the
+   * sender is authorized. The override resolves through the same alias index as
+   * `/model` directives — if alias resolution fails, the hint is dropped silently.
+   * Never persists to the session; lasts exactly one turn.
+   */
+  autoModelOverride?: { raw: string; source: "auto" };
 };

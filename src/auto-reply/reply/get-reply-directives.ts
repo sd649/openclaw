@@ -422,6 +422,30 @@ export async function resolveReplyDirectives(params: {
     };
   }
 
+  // One-turn auto model override (e.g. Telegram hard-task auto Opus).
+  // Honored only when: (a) sender is authorized, (b) no explicit user /model directive,
+  // (c) no session sticky model override, (d) no heartbeat-pinned model. Alias-only
+  // guard: the hint must resolve through aliasIndex.byAlias — bare provider/model
+  // strings are rejected so providers cannot smuggle in unconfigured models. The swap
+  // is local to this turn — directives stay untouched, and persistInlineDirectives
+  // is never invoked, so the session sticky model remains whatever the user last set.
+  const autoModelOverrideHint = opts?.autoModelOverride;
+  if (
+    autoModelOverrideHint &&
+    command.isAuthorizedSender &&
+    !directives.hasModelDirective &&
+    !hasResolvedHeartbeatModelOverride &&
+    !normalizeOptionalString(targetSessionEntry?.modelOverride) &&
+    !normalizeOptionalString(targetSessionEntry?.providerOverride)
+  ) {
+    const aliasKey = normalizeLowercaseStringOrEmpty(autoModelOverrideHint.raw);
+    const aliasMatch = aliasKey ? params.aliasIndex.byAlias.get(aliasKey) : undefined;
+    if (aliasMatch) {
+      provider = aliasMatch.ref.provider;
+      model = aliasMatch.ref.model;
+    }
+  }
+
   const requireMention = await resolveGroupRequireMention({
     cfg,
     ctx: sessionCtx,
