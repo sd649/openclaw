@@ -658,6 +658,26 @@ export function resolveClawHubBaseUrl(baseUrl?: string): string {
   return normalizeBaseUrl(baseUrl);
 }
 
+/**
+ * Treats the install/update registry as "official" when the requested
+ * baseUrl is either absent, equal to the hard-coded default, or equal to
+ * the operator-configured override (`OPENCLAW_CLAWHUB_URL` / `CLAWHUB_URL`).
+ *
+ * Custom / third-party registries are non-official by default. Skill install
+ * paths reject non-official URLs unless an explicit trusted override is
+ * granted by the operator — the goal is to keep ClawHub-driven supply chain
+ * scoped to the registry the operator has authenticated against.
+ */
+export function isOfficialClawHubBaseUrl(baseUrl?: string): boolean {
+  const normalized = normalizeBaseUrl(baseUrl);
+  const envOverride =
+    normalizeOptionalString(process.env.OPENCLAW_CLAWHUB_URL) ||
+    normalizeOptionalString(process.env.CLAWHUB_URL) ||
+    DEFAULT_CLAWHUB_URL;
+  const envNormalized = envOverride.replace(/\/+$/, "") || DEFAULT_CLAWHUB_URL;
+  return normalized === envNormalized || normalized === DEFAULT_CLAWHUB_URL;
+}
+
 function formatSha256Integrity(bytes: Uint8Array): string {
   const digest = createHash("sha256").update(bytes).digest("base64");
   return `sha256-${digest}`;

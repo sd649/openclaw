@@ -1,7 +1,9 @@
+import fs from "node:fs/promises";
 import path from "node:path";
 import {
   downloadClawHubSkillArchive,
   fetchClawHubSkillDetail,
+  isOfficialClawHubBaseUrl,
   resolveClawHubBaseUrl,
   searchClawHubSkills,
   type ClawHubSkillDetail,
@@ -11,6 +13,7 @@ import { formatErrorMessage } from "../infra/errors.js";
 import { pathExists } from "../infra/fs-safe.js";
 import { withExtractedArchiveRoot } from "../infra/install-flow.js";
 import { tryReadJson, writeJson } from "../infra/json-files.js";
+import { bumpSkillsSnapshotVersion } from "./skills/refresh-state.js";
 import {
   CLAWHUB_SKILL_ARCHIVE_ROOT_MARKERS,
   installExtractedSkillRoot,
@@ -22,6 +25,56 @@ import {
 const DOT_DIR = ".clawhub";
 const LEGACY_DOT_DIR = ".clawdhub";
 const SKILL_ORIGIN_RELATIVE_PATH = path.join(DOT_DIR, "origin.json");
+const AUDIT_LOG_FILENAME = "audit.jsonl";
+
+type ClawHubInstallAuditEvent =
+  | {
+      type: "install.start";
+      slug: string;
+      version: string;
+      registry: string;
+      installId: string;
+      mode: "install" | "update";
+      official: boolean;
+    }
+  | {
+      type: "install.success";
+      slug: string;
+      version: string;
+      registry: string;
+      installId: string;
+      previousVersion: string | null;
+      targetDir: string;
+      mode: "install" | "update";
+    }
+  | {
+      type: "install.failure";
+      slug: string;
+      registry: string;
+      installId: string;
+      reason: "non-official-registry" | "scan-blocked" | "extract-failed" | "other";
+      mode: "install" | "update";
+      message: string;
+      version?: string;
+    };
+
+async function appendClawHubAuditEntry(
+  workspaceDir: string,
+  event: ClawHubInstallAuditEvent,
+): Promise<void> {
+  try {
+    const dir = path.join(workspaceDir, DOT_DIR);
+    await fs.mkdir(dir, { recursive: true });
+    const line = `${JSON.stringify({ ts: Date.now(), ...event })}\n`;
+    await fs.appendFile(path.join(dir, AUDIT_LOG_FILENAME), line, "utf8");
+  } catch {
+    // Audit append is best-effort — failure must not block install path.
+  }
+}
+
+function buildClawHubInstallId(slug: string, version: string): string {
+  return `clawhub-skill-install/${slug}@${version}`;
+}
 
 export type ClawHubSkillOrigin = {
   version: 1;
@@ -88,6 +141,21 @@ type ClawHubInstallParams = {
   baseUrl?: string;
   force?: boolean;
   logger?: Logger;
+  /**
+   * Operator-granted override allowing install/update against a
+   * non-official ClawHub registry. Required for any baseUrl that does not
+   * resolve to the default or the `OPENCLAW_CLAWHUB_URL`/`CLAWHUB_URL`
+   * operator override. The override is consumed by the calling code path
+   * (CLI flag, plugin-approval decision); this module only checks for the
+   * flag.
+   */
+  trustedSourceLinkedOfficialInstall?: boolean;
+  /**
+   * Forwarded to the skill install scanner. Setting this without a
+   * resolved plugin.approval.request decision is gated by callers — it is
+   * not the responsibility of this module to authenticate the override.
+   */
+  dangerouslyForceUnsafeInstall?: boolean;
 };
 
 type TrackedUpdateTarget =
@@ -203,12 +271,33 @@ async function resolveInstallVersion(params: {
 async function performClawHubSkillInstall(
   params: ClawHubInstallParams,
 ): Promise<InstallClawHubSkillResult> {
+  const mode: "install" | "update" = params.force ? "update" : "install";
+  const registry = resolveClawHubBaseUrl(params.baseUrl);
+  const isOfficial = isOfficialClawHubBaseUrl(params.baseUrl);
+  if (!isOfficial && !params.trustedSourceLinkedOfficialInstall) {
+    const error = `ClawHub install blocked: registry "${registry}" is not the configured official registry. Set OPENCLAW_CLAWHUB_URL or pass an explicit trusted override.`;
+    await appendClawHubAuditEntry(params.workspaceDir, {
+      type: "install.failure",
+      slug: params.slug,
+      registry,
+      installId: buildClawHubInstallId(params.slug, params.version ?? "unknown"),
+      reason: "non-official-registry",
+      mode,
+      message: error,
+      ...(params.version ? { version: params.version } : {}),
+    });
+    return { ok: false, error };
+  }
+
+  let resolvedVersion: string | undefined;
   try {
     const { detail, version } = await resolveInstallVersion({
       slug: params.slug,
       version: params.version,
       baseUrl: params.baseUrl,
     });
+    resolvedVersion = version;
+    const installId = buildClawHubInstallId(params.slug, version);
     const targetDir = resolveWorkspaceSkillInstallDir(params.workspaceDir, params.slug);
     if (!params.force && (await pathExists(targetDir))) {
       return {
@@ -216,6 +305,19 @@ async function performClawHubSkillInstall(
         error: `Skill already exists at ${targetDir}. Re-run with force/update.`,
       };
     }
+
+    await appendClawHubAuditEntry(params.workspaceDir, {
+      type: "install.start",
+      slug: params.slug,
+      version,
+      registry,
+      installId,
+      mode,
+      official: isOfficial,
+    });
+
+    const previousVersion =
+      (await readClawHubSkillOrigin(targetDir).catch(() => null))?.installedVersion ?? null;
 
     params.logger?.info?.(`Downloading ${params.slug}@${version} from ClawHub…`);
     const archive = await downloadClawHubSkillArchive({
@@ -234,20 +336,37 @@ async function performClawHubSkillInstall(
             workspaceDir: params.workspaceDir,
             slug: params.slug,
             extractedRoot: rootDir,
-            mode: params.force ? "update" : "install",
+            mode,
             logger: params.logger,
-            scan: false,
+            scan: {
+              origin: `clawhub:${registry}`,
+              installId,
+              ...(params.dangerouslyForceUnsafeInstall
+                ? { dangerouslyForceUnsafeInstall: true }
+                : {}),
+            },
             rootMarkers: CLAWHUB_SKILL_ARCHIVE_ROOT_MARKERS,
           }),
       });
       if (!install.ok) {
+        const failureKind = "failureKind" in install ? install.failureKind : undefined;
+        await appendClawHubAuditEntry(params.workspaceDir, {
+          type: "install.failure",
+          slug: params.slug,
+          registry,
+          installId,
+          version,
+          reason: failureKind === "invalid-request" ? "scan-blocked" : "extract-failed",
+          mode,
+          message: install.error,
+        });
         return { ok: false, error: install.error };
       }
 
       const installedAt = Date.now();
       await writeClawHubSkillOrigin(install.targetDir, {
         version: 1,
-        registry: resolveClawHubBaseUrl(params.baseUrl),
+        registry,
         slug: params.slug,
         installedVersion: version,
         installedAt,
@@ -258,6 +377,23 @@ async function performClawHubSkillInstall(
         installedAt,
       };
       await writeClawHubSkillsLockfile(params.workspaceDir, lock);
+
+      bumpSkillsSnapshotVersion({
+        workspaceDir: params.workspaceDir,
+        reason: "manual",
+        changedPath: install.targetDir,
+      });
+
+      await appendClawHubAuditEntry(params.workspaceDir, {
+        type: "install.success",
+        slug: params.slug,
+        version,
+        registry,
+        installId,
+        previousVersion,
+        targetDir: install.targetDir,
+        mode,
+      });
 
       return {
         ok: true,
@@ -270,9 +406,20 @@ async function performClawHubSkillInstall(
       await archive.cleanup().catch(() => undefined);
     }
   } catch (err) {
+    const message = formatErrorMessage(err);
+    await appendClawHubAuditEntry(params.workspaceDir, {
+      type: "install.failure",
+      slug: params.slug,
+      registry,
+      installId: buildClawHubInstallId(params.slug, resolvedVersion ?? params.version ?? "unknown"),
+      ...(resolvedVersion ? { version: resolvedVersion } : params.version ? { version: params.version } : {}),
+      reason: "other",
+      mode,
+      message,
+    });
     return {
       ok: false,
-      error: formatErrorMessage(err),
+      error: message,
     };
   }
 }
@@ -339,6 +486,8 @@ export async function installSkillFromClawHub(params: {
   baseUrl?: string;
   force?: boolean;
   logger?: Logger;
+  trustedSourceLinkedOfficialInstall?: boolean;
+  dangerouslyForceUnsafeInstall?: boolean;
 }): Promise<InstallClawHubSkillResult> {
   return await installRequestedSkillFromClawHub(params);
 }
@@ -348,6 +497,8 @@ export async function updateSkillsFromClawHub(params: {
   slug?: string;
   baseUrl?: string;
   logger?: Logger;
+  trustedSourceLinkedOfficialInstall?: boolean;
+  dangerouslyForceUnsafeInstall?: boolean;
 }): Promise<UpdateClawHubSkillResult[]> {
   const lock = await readClawHubSkillsLockfile(params.workspaceDir);
   const slugs = params.slug
@@ -380,6 +531,12 @@ export async function updateSkillsFromClawHub(params: {
       baseUrl: tracked.baseUrl,
       force: true,
       logger: params.logger,
+      ...(params.trustedSourceLinkedOfficialInstall
+        ? { trustedSourceLinkedOfficialInstall: true }
+        : {}),
+      ...(params.dangerouslyForceUnsafeInstall
+        ? { dangerouslyForceUnsafeInstall: true }
+        : {}),
     });
     if (!install.ok) {
       results.push(install);
