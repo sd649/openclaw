@@ -2,8 +2,10 @@ import { Type } from "typebox";
 import { getRuntimeConfig } from "../../config/config.js";
 import { resolveAgentWorkspaceDir, resolveDefaultAgentId } from "../agent-scope.js";
 import {
+  installSkillFromClawHub,
   searchSkillsFromClawHub,
   type ClawHubSkillsLockfile,
+  type InstallClawHubSkillResult,
 } from "../skills-clawhub.js";
 import {
   fetchClawHubSkillDetail,
@@ -11,6 +13,7 @@ import {
   type ClawHubSkillSearchResult,
 } from "../../infra/clawhub.js";
 import { buildWorkspaceSkillStatus, type SkillStatusEntry } from "../skills-status.js";
+import { callGatewayTool } from "./gateway.js";
 import {
   asToolParamsRecord,
   jsonResult,
@@ -45,20 +48,21 @@ const SkillsToolSchema = Type.Object({
     Type.Literal("list"),
     Type.Literal("check"),
     Type.Literal("install_request"),
+    Type.Literal("install"),
   ]),
   /** ClawHub query string for `search`. */
   query: Type.Optional(Type.String()),
   /** Result limit for `search`. */
   limit: Type.Optional(Type.Number()),
-  /** Skill slug for `info` and `install_request`. */
+  /** Skill slug for `info`, `install_request`, and `install`. */
   slug: Type.Optional(Type.String()),
-  /** Optional version override for `install_request`. */
+  /** Optional version override for `install_request` / `install`. */
   version: Type.Optional(Type.String()),
   /** Optional ClawHub baseUrl override (testing / private registries). */
   baseUrl: Type.Optional(Type.String()),
   /** Optional agent id override for `list`/`check`. */
   agentId: Type.Optional(Type.String()),
-  /** One-line reason the agent wants this skill — included in approval plan. */
+  /** One-line reason the agent wants this skill — included in approval prompt. */
   reason: Type.Optional(Type.String()),
 });
 
@@ -67,6 +71,12 @@ type SkillsToolCreateOptions = {
   workspaceDir?: string;
   /** Agent id default when caller doesn't pass one (for skill filters). */
   agentId?: string;
+  /**
+   * Override for the gateway callout used by the `install` action.
+   * Tests inject a stub; production wiring leaves this undefined and
+   * the tool calls the real `plugin.approval.request` channel.
+   */
+  callGateway?: CallGatewayToolFn;
 };
 
 type SkillsSearchResultEntry = {
@@ -263,6 +273,171 @@ function executeInstallRequestAction(
   };
 }
 
+type SkillsInstallActionResult =
+  | {
+      action: "install";
+      status: "installed";
+      slug: string;
+      version: string;
+      targetDir: string;
+      approvalId: string;
+      decision: "allow-once";
+    }
+  | {
+      action: "install";
+      status: "denied" | "cancelled" | "approval-failed";
+      slug: string;
+      approvalId?: string;
+      decision?: string | null;
+      reason: string;
+    }
+  | {
+      action: "install";
+      status: "install-failed";
+      slug: string;
+      approvalId: string;
+      decision: string;
+      error: string;
+    };
+
+type CallGatewayToolFn = typeof callGatewayTool;
+
+async function requestSkillInstallApprovalDecision(
+  callGateway: CallGatewayToolFn,
+  payload: {
+    slug: string;
+    version?: string;
+    baseUrl?: string;
+    reason?: string;
+    workspaceDir: string;
+    agentId?: string;
+  },
+): Promise<{ id: string; decision: string | null } | { error: string }> {
+  try {
+    const requestResult = await callGateway<{ id?: string; decision?: string | null }>(
+      "plugin.approval.request",
+      { timeoutMs: 180_000 },
+      {
+        pluginId: "openclaw.skills",
+        toolName: "skills.install",
+        title: `Install skill "${payload.slug}"${payload.version ? `@${payload.version}` : ""}`,
+        description: payload.reason
+          ? `Agent reason: ${payload.reason}`
+          : `Skill install requested by agent for workspace ${payload.workspaceDir}.`,
+        severity: "medium",
+        allowedDecisions: ["allow-once", "deny"],
+        timeoutMs: 180_000,
+        twoPhase: true,
+        metadata: {
+          slug: payload.slug,
+          ...(payload.version ? { version: payload.version } : {}),
+          ...(payload.baseUrl ? { baseUrl: payload.baseUrl } : {}),
+          workspaceDir: payload.workspaceDir,
+          ...(payload.agentId ? { agentId: payload.agentId } : {}),
+        },
+      },
+      { expectFinal: false },
+    );
+    const id = requestResult?.id;
+    if (!id) {
+      return { error: "Plugin approval request did not return an id" };
+    }
+    if (Object.prototype.hasOwnProperty.call(requestResult, "decision")) {
+      return { id, decision: requestResult.decision ?? null };
+    }
+    const waitResult = await callGateway<{ id?: string; decision?: string | null }>(
+      "plugin.approval.waitDecision",
+      { timeoutMs: 190_000 },
+      { id },
+    );
+    return { id, decision: waitResult?.decision ?? null };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+async function executeInstallAction(
+  params: Record<string, unknown>,
+  ctx: {
+    workspaceDir: string;
+    agentId?: string;
+    callGateway: CallGatewayToolFn;
+  },
+): Promise<SkillsInstallActionResult> {
+  const slug = readStringParam(params, "slug", { required: true });
+  const version = trimToUndefined(readStringParam(params, "version"));
+  const baseUrl = trimToUndefined(readStringParam(params, "baseUrl"));
+  const reason = trimToUndefined(readStringParam(params, "reason"));
+
+  const approval = await requestSkillInstallApprovalDecision(ctx.callGateway, {
+    slug,
+    ...(version ? { version } : {}),
+    ...(baseUrl ? { baseUrl } : {}),
+    ...(reason ? { reason } : {}),
+    workspaceDir: ctx.workspaceDir,
+    ...(ctx.agentId ? { agentId: ctx.agentId } : {}),
+  });
+
+  if ("error" in approval) {
+    return {
+      action: "install",
+      status: "approval-failed",
+      slug,
+      reason: approval.error,
+    };
+  }
+
+  if (approval.decision === null) {
+    return {
+      action: "install",
+      status: "cancelled",
+      slug,
+      approvalId: approval.id,
+      decision: null,
+      reason: "Plugin approval was cancelled or not routed",
+    };
+  }
+
+  if (approval.decision !== "allow-once") {
+    return {
+      action: "install",
+      status: "denied",
+      slug,
+      approvalId: approval.id,
+      decision: approval.decision,
+      reason: `Plugin approval decision was ${approval.decision} (expected allow-once)`,
+    };
+  }
+
+  const installResult: InstallClawHubSkillResult = await installSkillFromClawHub({
+    workspaceDir: ctx.workspaceDir,
+    slug,
+    ...(version ? { version } : {}),
+    ...(baseUrl ? { baseUrl } : {}),
+  });
+
+  if (!installResult.ok) {
+    return {
+      action: "install",
+      status: "install-failed",
+      slug,
+      approvalId: approval.id,
+      decision: approval.decision,
+      error: installResult.error,
+    };
+  }
+
+  return {
+    action: "install",
+    status: "installed",
+    slug: installResult.slug,
+    version: installResult.version,
+    targetDir: installResult.targetDir,
+    approvalId: approval.id,
+    decision: "allow-once",
+  };
+}
+
 export function createSkillsTool(opts?: SkillsToolCreateOptions): AnyAgentTool {
   return {
     label: "Skills",
@@ -300,6 +475,16 @@ export function createSkillsTool(opts?: SkillsToolCreateOptions): AnyAgentTool {
         case "install_request": {
           const plan = executeInstallRequestAction(params);
           return jsonResult({ action, plan });
+        }
+        case "install": {
+          const workspaceDir =
+            workspaceDirOverride ?? resolveDefaultSkillsWorkspaceDir(cfg, agentIdOverride);
+          const installResult = await executeInstallAction(params, {
+            workspaceDir,
+            ...(agentIdOverride ? { agentId: agentIdOverride } : {}),
+            callGateway: opts?.callGateway ?? callGatewayTool,
+          });
+          return jsonResult(installResult);
         }
         default:
           throw new ToolInputError(`Unknown skills action: ${action}`);

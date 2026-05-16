@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { createSkillsTool } from "./skills-tool.js";
 
@@ -17,6 +17,10 @@ vi.mock("../agent-scope.js", () => ({
   resolveDefaultAgentId: (_cfg: unknown) => "main",
 }));
 
+const { installSkillFromClawHubMock } = vi.hoisted(() => ({
+  installSkillFromClawHubMock: vi.fn(),
+}));
+
 vi.mock("../skills-clawhub.js", () => ({
   searchSkillsFromClawHub: vi.fn(async ({ query, limit }: { query?: string; limit?: number }) => {
     return [
@@ -30,6 +34,7 @@ vi.mock("../skills-clawhub.js", () => ({
       },
     ].slice(0, limit ?? 1);
   }),
+  installSkillFromClawHub: installSkillFromClawHubMock,
 }));
 
 vi.mock("../../infra/clawhub.js", () => ({
@@ -204,5 +209,189 @@ describe("skills-tool", () => {
     await expect(
       tool.execute("call-9", { action: "install_request" }),
     ).rejects.toThrow(/slug required/i);
+  });
+
+  describe("install action (approval-gated)", () => {
+    beforeEach(() => {
+      installSkillFromClawHubMock.mockReset();
+    });
+
+    function makeApprovalGateway(
+      decisions: Array<{ id?: string; decision?: string | null }>,
+      onCall?: (method: string, params?: unknown) => void,
+    ) {
+      let index = 0;
+      return vi.fn(async (method: string, _opts: unknown, params: unknown) => {
+        onCall?.(method, params);
+        if (method === "plugin.approval.request") {
+          const next = decisions[index] ?? { decision: null };
+          // expectFinal:false path returns immediately with id (and maybe decision).
+          return next;
+        }
+        if (method === "plugin.approval.waitDecision") {
+          const next = decisions[index] ?? { decision: null };
+          index += 1;
+          return next;
+        }
+        return {};
+      });
+    }
+
+    it("installs when plugin.approval.request resolves allow-once", async () => {
+      installSkillFromClawHubMock.mockResolvedValueOnce({
+        ok: true,
+        slug: "sample-skill",
+        version: "1.2.3",
+        targetDir: "/tmp/openclaw-skills-tool-test/skills/sample-skill",
+        detail: { skill: { slug: "sample-skill" } },
+      });
+      const callGateway = makeApprovalGateway([{ id: "approval-1", decision: "allow-once" }]);
+      const tool = createSkillsTool({
+        workspaceDir: "/tmp/openclaw-skills-tool-test",
+        agentId: "main",
+        callGateway: callGateway as never,
+      });
+      const result = await tool.execute("call-install-1", {
+        action: "install",
+        slug: "sample-skill",
+        version: "1.2.3",
+        reason: "test install",
+      });
+      const parsed = parseToolJson(result) as {
+        action: string;
+        status: string;
+        slug: string;
+        version?: string;
+        approvalId?: string;
+        decision?: string;
+      };
+      expect(parsed.action).toBe("install");
+      expect(parsed.status).toBe("installed");
+      expect(parsed.slug).toBe("sample-skill");
+      expect(parsed.version).toBe("1.2.3");
+      expect(parsed.approvalId).toBe("approval-1");
+      expect(parsed.decision).toBe("allow-once");
+      expect(installSkillFromClawHubMock).toHaveBeenCalledTimes(1);
+      const installCall = installSkillFromClawHubMock.mock.calls.at(0)?.[0];
+      expect(installCall).toMatchObject({
+        workspaceDir: "/tmp/openclaw-skills-tool-test",
+        slug: "sample-skill",
+        version: "1.2.3",
+      });
+    });
+
+    it("does not install when plugin.approval.request returns deny", async () => {
+      const callGateway = makeApprovalGateway([{ id: "approval-2", decision: "deny" }]);
+      const tool = createSkillsTool({
+        workspaceDir: "/tmp/openclaw-skills-tool-test",
+        agentId: "main",
+        callGateway: callGateway as never,
+      });
+      const result = await tool.execute("call-install-2", {
+        action: "install",
+        slug: "sample-skill",
+      });
+      const parsed = parseToolJson(result) as { status: string; decision?: string };
+      expect(parsed.status).toBe("denied");
+      expect(parsed.decision).toBe("deny");
+      expect(installSkillFromClawHubMock).not.toHaveBeenCalled();
+    });
+
+    it("does not install when plugin.approval.request returns null (no route)", async () => {
+      const callGateway = makeApprovalGateway([{ id: "approval-3", decision: null }]);
+      const tool = createSkillsTool({
+        workspaceDir: "/tmp/openclaw-skills-tool-test",
+        agentId: "main",
+        callGateway: callGateway as never,
+      });
+      const result = await tool.execute("call-install-3", {
+        action: "install",
+        slug: "sample-skill",
+      });
+      const parsed = parseToolJson(result) as { status: string };
+      expect(parsed.status).toBe("cancelled");
+      expect(installSkillFromClawHubMock).not.toHaveBeenCalled();
+    });
+
+    it("reports install-failed when installSkillFromClawHub returns ok: false", async () => {
+      installSkillFromClawHubMock.mockResolvedValueOnce({
+        ok: false,
+        error: "scanner blocked sample-skill",
+      });
+      const callGateway = makeApprovalGateway([{ id: "approval-4", decision: "allow-once" }]);
+      const tool = createSkillsTool({
+        workspaceDir: "/tmp/openclaw-skills-tool-test",
+        agentId: "main",
+        callGateway: callGateway as never,
+      });
+      const result = await tool.execute("call-install-4", {
+        action: "install",
+        slug: "sample-skill",
+      });
+      const parsed = parseToolJson(result) as { status: string; error?: string; approvalId?: string };
+      expect(parsed.status).toBe("install-failed");
+      expect(parsed.error).toContain("scanner blocked");
+      expect(parsed.approvalId).toBe("approval-4");
+    });
+
+    it("reports approval-failed when plugin.approval.request throws", async () => {
+      const callGateway = vi.fn(async () => {
+        throw new Error("gateway down");
+      });
+      const tool = createSkillsTool({
+        workspaceDir: "/tmp/openclaw-skills-tool-test",
+        agentId: "main",
+        callGateway: callGateway as never,
+      });
+      const result = await tool.execute("call-install-5", {
+        action: "install",
+        slug: "sample-skill",
+      });
+      const parsed = parseToolJson(result) as { status: string; reason?: string };
+      expect(parsed.status).toBe("approval-failed");
+      expect(parsed.reason).toContain("gateway down");
+      expect(installSkillFromClawHubMock).not.toHaveBeenCalled();
+    });
+
+    it("install action requires slug", async () => {
+      const tool = createSkillsTool();
+      await expect(tool.execute("call-install-6", { action: "install" })).rejects.toThrow(
+        /slug required/i,
+      );
+    });
+
+    it("uses plugin.approval.waitDecision when the request response lacks decision", async () => {
+      installSkillFromClawHubMock.mockResolvedValueOnce({
+        ok: true,
+        slug: "sample-skill",
+        version: "1.2.3",
+        targetDir: "/tmp/openclaw-skills-tool-test/skills/sample-skill",
+        detail: { skill: { slug: "sample-skill" } },
+      });
+      const seenMethods: string[] = [];
+      const callGateway = vi.fn(async (method: string) => {
+        seenMethods.push(method);
+        if (method === "plugin.approval.request") {
+          return { id: "approval-7" };
+        }
+        if (method === "plugin.approval.waitDecision") {
+          return { id: "approval-7", decision: "allow-once" };
+        }
+        return {};
+      });
+      const tool = createSkillsTool({
+        workspaceDir: "/tmp/openclaw-skills-tool-test",
+        agentId: "main",
+        callGateway: callGateway as never,
+      });
+      const result = await tool.execute("call-install-7", {
+        action: "install",
+        slug: "sample-skill",
+      });
+      const parsed = parseToolJson(result) as { status: string };
+      expect(parsed.status).toBe("installed");
+      expect(seenMethods).toContain("plugin.approval.request");
+      expect(seenMethods).toContain("plugin.approval.waitDecision");
+    });
   });
 });
