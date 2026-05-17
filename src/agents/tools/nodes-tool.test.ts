@@ -336,6 +336,63 @@ describe("createNodesTool screen_record duration guardrails", () => {
     );
   });
 
+  it("blocks invokeCommand network.wol so wake_lan stays the only WOL path", async () => {
+    const tool = createNodesTool();
+
+    await expect(
+      tool.execute("call-1", {
+        action: "invoke",
+        node: "relay-pi",
+        invokeCommand: "network.wol",
+      }),
+    ).rejects.toThrow(
+      'invokeCommand "network.wol" is owner-only and never callable via the generic nodes.invoke surface; use action="wake_lan"',
+    );
+  });
+
+  it("dispatches wake_lan with alias and operator.admin scope, never MAC", async () => {
+    gatewayMocks.callGatewayTool.mockResolvedValue({
+      payload: {
+        ok: true,
+        alias: "home-pc",
+        broadcast: "192.168.1.255",
+        port: 9,
+        ts: "2026-05-17T00:00:00.000Z",
+      },
+    });
+    const tool = createNodesTool();
+
+    await tool.execute("call-1", {
+      action: "wake_lan",
+      node: "relay-pi",
+      alias: "home-pc",
+    });
+
+    expect(gatewayMocks.callGatewayTool).toHaveBeenCalledTimes(1);
+    const call = gatewayMocks.callGatewayTool.mock.calls[0] as
+      | [string, unknown, { command?: string; params?: Record<string, unknown> }, { scopes?: string[] }]
+      | undefined;
+    if (!call) {
+      throw new Error("expected callGatewayTool to be called");
+    }
+    expect(call[0]).toBe("node.invoke");
+    expect(call[2].command).toBe("network.wol");
+    expect(call[2].params).toEqual({ alias: "home-pc" });
+    expect(call[2].params?.mac).toBeUndefined();
+    expect(call[3].scopes).toEqual(["operator.admin"]);
+  });
+
+  it("requires alias param for wake_lan", async () => {
+    const tool = createNodesTool();
+
+    await expect(
+      tool.execute("call-1", {
+        action: "wake_lan",
+        node: "relay-pi",
+      }),
+    ).rejects.toThrow(/alias/);
+  });
+
   it("keeps invoke pairing guidance for scope upgrade rejections", async () => {
     gatewayMocks.callGatewayTool.mockRejectedValueOnce(
       new Error("scope upgrade pending approval (requestId: req-123)"),

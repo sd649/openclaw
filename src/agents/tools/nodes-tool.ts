@@ -35,6 +35,7 @@ const NODES_TOOL_ACTIONS = [
   "device_info",
   "device_permissions",
   "device_health",
+  "wake_lan",
   "invoke",
 ] as const;
 
@@ -116,6 +117,13 @@ const NodesToolSchema = Type.Object({
   invokeCommand: Type.Optional(Type.String()),
   invokeParamsJson: Type.Optional(Type.String()),
   invokeTimeoutMs: Type.Optional(Type.Number()),
+  // wake_lan
+  alias: Type.Optional(
+    Type.String({
+      description:
+        "wake_lan: local node-host alias of the target machine. MAC/broadcast resolve on the node-host; never accept MAC in agent payload.",
+    }),
+  ),
 });
 
 export function createNodesTool(options?: {
@@ -271,6 +279,23 @@ export function createNodesTool(options?: {
               allowMediaInvokeCommands: options?.allowMediaInvokeCommands,
               mediaInvokeActions: MEDIA_INVOKE_ACTIONS,
             });
+          }
+          case "wake_lan": {
+            const node = readStringParam(params, "node", { required: true });
+            const alias = readStringParam(params, "alias", { required: true });
+            const nodeId = await resolveNodeId(gatewayOpts, node);
+            const raw = await callGatewayTool<{ payload: unknown }>(
+              "node.invoke",
+              gatewayOpts,
+              {
+                nodeId,
+                command: "network.wol",
+                params: { alias },
+                idempotencyKey: crypto.randomUUID(),
+              },
+              { scopes: ["operator.admin"] },
+            );
+            return jsonResult(raw?.payload ?? {});
           }
           case "invoke": {
             return await executeNodeCommandAction({

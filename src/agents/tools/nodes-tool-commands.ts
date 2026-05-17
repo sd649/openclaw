@@ -8,7 +8,7 @@ import { callGatewayTool } from "./gateway.js";
 import { POLICY_REDIRECT_INVOKE_COMMANDS } from "./nodes-tool-media.js";
 import { resolveNodeId } from "./nodes-utils.js";
 
-const BLOCKED_INVOKE_COMMANDS = new Set(["system.run", "system.run.prepare"]);
+const BLOCKED_INVOKE_COMMANDS = new Set(["system.run", "system.run.prepare", "network.wol"]);
 
 const NODE_READ_ACTION_COMMANDS = {
   camera_list: "camera.list",
@@ -119,6 +119,11 @@ export async function executeNodeCommandAction(params: {
       const invokeCommand = readStringParam(params.input, "invokeCommand", { required: true });
       const invokeCommandNormalized = normalizeLowercaseStringOrEmpty(invokeCommand);
       if (BLOCKED_INVOKE_COMMANDS.has(invokeCommandNormalized)) {
+        if (invokeCommandNormalized === "network.wol") {
+          throw new Error(
+            `invokeCommand "${invokeCommand}" is owner-only and never callable via the generic nodes.invoke surface; use action="wake_lan"`,
+          );
+        }
         throw new Error(
           `invokeCommand "${invokeCommand}" is reserved for shell execution; use exec with host=node instead`,
         );
