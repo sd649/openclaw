@@ -83,7 +83,7 @@ export function resolveDigitalTwinVaultDir(env: NodeJS.ProcessEnv = process.env)
 export function redactSecretsOnly(text: string): string {
   let out = text;
   for (const pattern of TOKEN_REDACTION_PATTERNS) {
-    out = out.replace(pattern, (match, prefix?: string) => {
+    out = out.replace(pattern, (_match, prefix?: string) => {
       if (typeof prefix === "string") {
         return `${prefix}[redact]`;
       }
