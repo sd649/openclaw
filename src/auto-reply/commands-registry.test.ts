@@ -234,6 +234,19 @@ describe("commands registry", () => {
     expect(requireNativeSpec(listNativeCommandSpecs(), "side").acceptsArgs).toBe(true);
   });
 
+  it("exposes /wake as owner-only with target+node args", () => {
+    const wake = requireChatCommand("wake");
+    expect(wake.nativeName).toBe("wake");
+    expect(wake.ownerOnly).toBe(true);
+    expect(wake.acceptsArgs).toBe(true);
+    expect(wake.args?.map((arg) => arg.name)).toEqual(["target", "node"]);
+    const targetArg = wake.args?.[0];
+    expect(targetArg?.required).toBe(true);
+    expect(targetArg?.type).toBe("string");
+    const nodeArg = wake.args?.[1];
+    expect(nodeArg?.required).toBeFalsy();
+  });
+
   it("filters commands based on config flags", () => {
     const disabled = listChatCommandsForConfig({
       commands: { config: false, plugins: false, debug: false },

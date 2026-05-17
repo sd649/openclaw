@@ -38,6 +38,8 @@ type DefineChatCommandInput = {
   category?: CommandCategory;
   /** Progressive disclosure tier. Defaults to "standard". */
   tier?: CommandTier;
+  /** Reject non-owner senders even when the channel auth gate allows them. */
+  ownerOnly?: boolean;
 };
 
 export function defineChatCommand(command: DefineChatCommandInput): ChatCommandDefinition {
@@ -62,6 +64,7 @@ export function defineChatCommand(command: DefineChatCommandInput): ChatCommandD
     scope,
     category: command.category,
     tier: command.tier,
+    ownerOnly: command.ownerOnly,
   };
 }
 
@@ -250,6 +253,28 @@ export function buildBuiltinChatCommands(
       textAlias: "/tasks",
       category: "status",
       tier: "standard",
+    }),
+    defineChatCommand({
+      key: "wake",
+      nativeName: "wake",
+      description: "Wake a paired LAN target by alias (owner-only, audit-logged).",
+      textAlias: "/wake",
+      category: "management",
+      tier: "power",
+      ownerOnly: true,
+      args: [
+        {
+          name: "target",
+          description: "Configured WOL alias on the node-host (e.g., home-pc).",
+          type: "string",
+          required: true,
+        },
+        {
+          name: "node",
+          description: "Optional relay node id to forward via (default: bound node-host).",
+          type: "string",
+        },
+      ],
     }),
     defineChatCommand({
       key: "allowlist",

@@ -997,6 +997,13 @@ export const registerTelegramNativeCommands = ({
         const executionCfg = getRuntimeConfigSnapshot() ?? cfg;
 
         const commandDefinition = findCommandByNativeName(command.name, "telegram");
+        if (commandDefinition?.ownerOnly === true && auth.senderIsOwner !== true) {
+          await withTelegramApiErrorLogging({
+            operation: "sendMessage",
+            fn: () => bot.api.sendMessage(chatId, `/${command.name} is owner-only.`, threadParams),
+          });
+          return;
+        }
         const rawText = ctx.match?.trim() ?? "";
         const commandArgs = commandDefinition
           ? parseCommandArgs(commandDefinition, rawText)

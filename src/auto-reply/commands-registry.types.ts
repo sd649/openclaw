@@ -72,6 +72,13 @@ export type ChatCommandDefinition = {
   category?: CommandCategory;
   /** Progressive disclosure tier. Defaults to "standard" when omitted. */
   tier?: CommandTier;
+  /**
+   * Owner-only commands are rejected when the resolved sender is not the
+   * configured channel owner, even if the sender is otherwise authorized to
+   * issue commands. Used by sensitive routing primitives (e.g., `/wake`) that
+   * cannot be delegated to non-owner sessions.
+   */
+  ownerOnly?: boolean;
 };
 
 export type NativeCommandSpec = {
