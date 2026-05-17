@@ -6,6 +6,7 @@ export const NODE_SYSTEM_RUN_COMMANDS = [
 
 export const NODE_SYSTEM_NOTIFY_COMMAND = "system.notify";
 export const NODE_BROWSER_PROXY_COMMAND = "browser.proxy";
+export const NODE_NETWORK_WOL_COMMAND = "network.wol";
 
 export const NODE_EXEC_APPROVALS_COMMANDS = [
   "system.execApprovals.get",

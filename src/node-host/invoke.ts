@@ -25,6 +25,7 @@ import {
 } from "../infra/windows-encoding.js";
 import { normalizeLowercaseStringOrEmpty } from "../shared/string-coerce.js";
 import { buildSystemRunApprovalPlan, handleSystemRunInvoke } from "./invoke-system-run.js";
+import { handleWakeOnLanInvoke, WAKE_ON_LAN_COMMAND } from "./wake-on-lan.js";
 import type {
   ExecEventPayload,
   ExecFinishedEventParams,
@@ -405,6 +406,16 @@ export async function handleInvoke(
         hash: nextSnapshot.hash,
         file: redactExecApprovals(nextSnapshot.file),
       };
+      await sendJsonPayloadResult(client, frame, payload);
+    } catch (err) {
+      await sendInvalidRequestResult(client, frame, err);
+    }
+    return;
+  }
+
+  if (command === WAKE_ON_LAN_COMMAND) {
+    try {
+      const payload = await handleWakeOnLanInvoke(frame.paramsJSON);
       await sendJsonPayloadResult(client, frame, payload);
     } catch (err) {
       await sendInvalidRequestResult(client, frame, err);

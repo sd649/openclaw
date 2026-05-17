@@ -1,6 +1,7 @@
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import {
   NODE_BROWSER_PROXY_COMMAND,
+  NODE_NETWORK_WOL_COMMAND,
   NODE_SYSTEM_NOTIFY_COMMAND,
   NODE_SYSTEM_RUN_COMMANDS,
 } from "../infra/node-commands.js";
@@ -39,6 +40,11 @@ const MOTION_COMMANDS = ["motion.activity", "motion.pedometer"];
 
 const SMS_DANGEROUS_COMMANDS = ["sms.send", "sms.search"];
 
+// network.wol sends UDP magic packets on the LAN. Owner-only via dedicated
+// wake_lan tool action; never auto-allowed. Gateway operators must explicitly
+// opt-in via `gateway.nodes.allowCommands: ["network.wol"]`.
+const NETWORK_DANGEROUS_COMMANDS = [NODE_NETWORK_WOL_COMMAND];
+
 const TALK_PTT_COMMANDS = ["talk.ptt.start", "talk.ptt.stop", "talk.ptt.cancel", "talk.ptt.once"];
 
 // iOS nodes don't implement system.run/which, but they do support notifications.
@@ -69,6 +75,7 @@ export const DEFAULT_DANGEROUS_NODE_COMMANDS = [
   ...CALENDAR_DANGEROUS_COMMANDS,
   ...REMINDERS_DANGEROUS_COMMANDS,
   ...SMS_DANGEROUS_COMMANDS,
+  ...NETWORK_DANGEROUS_COMMANDS,
 ];
 
 const PLATFORM_DEFAULTS: Record<string, string[]> = {
