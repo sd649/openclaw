@@ -8,6 +8,7 @@ const DEFAULT_BROADCAST = "255.255.255.255";
 const DEFAULT_PORT = 9;
 const MAC_HEX_LENGTH = 12;
 const MAGIC_PACKET_LENGTH = 6 + 16 * 6;
+const ALIAS_PATTERN = /^[a-z0-9][a-z0-9_-]{0,62}$/i;
 
 type WakeOnLanTargetInput = {
   mac?: unknown;
@@ -100,7 +101,7 @@ function coerceTargetsFile(value: unknown): WakeOnLanLoadResult {
     if (!alias) {
       return { ok: false, reason: "alias must be non-empty" };
     }
-    if (!/^[a-z0-9][a-z0-9_-]{0,62}$/i.test(alias)) {
+    if (!ALIAS_PATTERN.test(alias)) {
       return { ok: false, reason: `alias '${alias}' contains invalid characters` };
     }
     const macInput = typeof entry?.mac === "string" ? entry.mac : "";
@@ -198,7 +199,7 @@ function readAliasParam(value: unknown): string | null {
     return null;
   }
   const alias = value.trim().toLowerCase();
-  if (!alias || !/^[a-z0-9][a-z0-9_-]{0,62}$/.test(alias)) {
+  if (!alias || !ALIAS_PATTERN.test(alias)) {
     return null;
   }
   return alias;
